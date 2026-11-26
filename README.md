@@ -779,7 +779,11 @@ The default address is `127.0.0.1:19263`. `--port` changes the loopback port. A 
 
 Keep the default loopback bind unless remote access is required. For non-loopback access, restrict the port with a firewall, private network, or authenticating reverse proxy. Do not expose the server directly to the public internet. The required `--insecure` flag acknowledges that the built-in token does not secure read endpoints.
 
-`--allow-origin` enables CORS for one explicit origin. The wildcard origin `*` is rejected.
+`--allow-origin` enables CORS for one explicit origin. The wildcard origin `*` is rejected. The value is compared to the request `Origin` by exact string match, so write it as `scheme://host[:port]` in lower case with no trailing slash (for example `https://example.com`).
+
+The mutating endpoints reject any request whose `Origin` header differs from `--allow-origin` with HTTP 403 and `error.code="origin_not_allowed"`, before the token check. Without `--allow-origin`, every request that carries `Origin` is rejected. Clients that send no `Origin` (curl, agents, CLI clients) are unaffected; browser extensions, Electron/Tauri/VS Code webviews, and proxies that add `Origin` are rejected unless their origin equals `--allow-origin`.
+
+On a loopback bind, every endpoint (including `GET /health`) rejects a `Host` header other than `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>` with HTTP 403 and `error.code="host_not_allowed"`. This blocks DNS rebinding. Non-loopback (`--insecure`) binds do not check `Host`.
 
 ### Endpoints
 
