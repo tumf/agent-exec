@@ -183,7 +183,7 @@ fn validate_schema_version(version: &str) -> Result<()> {
 /// separators and `:` are rejected on every platform, not only where they are
 /// native, so a reference validated on one host stays rejected on another. Both
 /// legacy ULID IDs and current fixed-length hex IDs satisfy this.
-fn validate_job_id(job_id: &str) -> Result<()> {
+pub(crate) fn validate_job_id(job_id: &str) -> Result<()> {
     if job_id.contains('/') || job_id.contains('\\') || job_id.contains(':') {
         return Err(invalid(
             "reference field job_id must not contain a path separator or colon",

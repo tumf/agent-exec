@@ -11809,3 +11809,38 @@ fn root_reference_wait_help_documents_the_reference_input() {
         "wait --help must explain the root-bound selection: {help}"
     );
 }
+
+// ── job ID path validation ────────────────────────────────────────────────────
+
+fn job_id_path_expect_not_found(args: &[&str]) {
+    let (v, status) = support::run_cmd_with_root_and_cwd(args, None, None);
+    assert_eq!(status.code(), Some(1), "expected exit 1 for {args:?}: {v}");
+    assert_eq!(v["error"]["code"], "job_not_found", "args {args:?}: {v}");
+}
+
+#[test]
+fn job_id_path_delete_parent_dir_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    let root = parent.join("root");
+    let keep = parent.join("keep");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&keep).unwrap();
+    let root_str = root.to_str().unwrap();
+
+    job_id_path_expect_not_found(&["delete", "--root", root_str, ".."]);
+    assert!(keep.is_dir(), "parent/keep must survive");
+    assert!(root.is_dir(), "parent/root must survive");
+
+    let job = root.join("01JQXK3M8EAAA00000000000AA");
+    std::fs::create_dir_all(&job).unwrap();
+    job_id_path_expect_not_found(&["delete", "--root", root_str, ""]);
+    assert!(job.is_dir(), "job directory must survive delete \"\"");
+}
+
+#[test]
+fn job_id_path_kill_and_status_are_rejected() {
+    let h = TestHarness::new();
+    job_id_path_expect_not_found(&["kill", "--root", h.root(), ".."]);
+    job_id_path_expect_not_found(&["status", "--root", h.root(), ""]);
+}
