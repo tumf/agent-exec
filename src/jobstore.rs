@@ -300,6 +300,9 @@ impl JobDir {
     /// directory or fails. Used by the root-bound reference consumer, where
     /// falling back to a prefix match would silently observe a different job.
     pub fn open_exact(root: &std::path::Path, job_id: &str) -> Result<Self> {
+        if crate::reference::validate_job_id(job_id).is_err() {
+            return Err(job_not_found(root, job_id));
+        }
         let path = root.join(job_id);
         if path.is_dir() {
             return Ok(JobDir {
@@ -326,6 +329,9 @@ impl JobDir {
     where
         F: Fn(&JobDir) -> bool,
     {
+        if crate::reference::validate_job_id(job_id).is_err() {
+            return Err(job_not_found(root, job_id));
+        }
         let path = root.join(job_id);
         if path.is_dir() {
             let job_dir = JobDir {
@@ -968,6 +974,31 @@ mod tests {
             err.downcast_ref::<JobNotFound>().is_some(),
             "expected JobNotFound, got: {err}"
         );
+    }
+
+    #[test]
+    fn job_id_path_like_ids_return_job_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        // One job so that "" would otherwise resolve as a unique prefix.
+        let id = "01JQXK3M8EAAA00000000000AA";
+        JobDir::create(&root, id, &make_meta(id, &root)).unwrap();
+        let abs = tmp.path().to_string_lossy().into_owned();
+
+        for bad in ["", ".", "..", "../x", abs.as_str()] {
+            let results = [
+                JobDir::open(&root, bad),
+                JobDir::open_matching(&root, bad, |_| true),
+                JobDir::open_exact(&root, bad),
+            ];
+            for result in results {
+                let err = result.expect_err(&format!("{bad:?} must not resolve"));
+                assert!(
+                    err.downcast_ref::<JobNotFound>().is_some(),
+                    "expected JobNotFound for {bad:?}, got: {err}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -444,6 +444,20 @@ fn test_status_not_found() {
 }
 
 #[test]
+fn job_id_path_http_encoded_dotdot_is_rejected() {
+    let srv = ServeProcess::start();
+    // --path-as-is: otherwise curl collapses the dot segment before sending.
+    let output = Command::new("curl")
+        .args(["-s", "--path-as-is", "-w", "\n%{http_code}"])
+        .arg(srv.url("/status/%2e%2e"))
+        .output()
+        .expect("curl GET");
+    let (status, json) = parse_curl_output(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(status, 404, "expected 404 for encoded '..': {json}");
+    assert_eq!(json["error"]["code"], "job_not_found");
+}
+
+#[test]
 fn test_status_ambiguous_prefix_returns_400() {
     let srv = ServeProcess::start();
     let first = "01abcdef000000000000000000000001";
