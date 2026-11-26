@@ -53,7 +53,9 @@ At the top of `resolve_matching` and `open_exact` in `src/jobstore.rs`, call `cr
 ## Acceptance Criteria
 
 - `agent-exec delete <id>` for `""`, `.`, `..`, `../x` or an absolute path returns exit 1 with `error.code="job_not_found"`, and the jobs root, its parent and unrelated files are not deleted.
-- `kill` and `status` for the same values return `job_not_found` too, and send no signal.
+- `agent-exec delete ""` returns `job_not_found` and existing jobs under the jobs root remain (`root.join("")` is the root itself, so this is as dangerous as `..`).
+- `kill` and `status` for the same values return `job_not_found` too. No signal is sent: validation happens before `state.json` is read, so this holds by construction and is not asserted separately by a test.
+- HTTP `GET /status/%2e%2e` (axum `Path` decodes it to `..`) also returns 404 `job_not_found`.
 - Existing full-ID matches, unique-prefix matches, `ambiguous_job_id` and ULID/hex coexistence behave as before.
 
 ## Explicit Completion Conditions
@@ -65,12 +67,14 @@ At the top of `resolve_matching` and `open_exact` in `src/jobstore.rs`, call `cr
 ## Preserved Contracts
 
 - The prefix-resolution rules (exact match first, a unique prefix resolves, `ambiguous_job_id` when several match).
+  - Intentional change: before, the empty string `""` resolved as a prefix when the root held exactly one job. After this change it returns `job_not_found`.
 - The `job_not_found` error shape (`job_not_found_error`) and the exit codes 0/1/2.
 - The `InvalidJobReference` behavior of `--from-json` references (it already validates before calling `open_exact`, so the result does not change).
 
 ## Failure Behavior
 
 - An invalid ID returns `job_not_found` before any filesystem access (`read_dir`, `is_dir`, `remove_dir_all`, signals).
+- The `InvalidJobReference` text from `validate_job_id` ("reference field job_id ...") is discarded and never appears in the `job_not_found` message.
 
 ## Out of Scope
 

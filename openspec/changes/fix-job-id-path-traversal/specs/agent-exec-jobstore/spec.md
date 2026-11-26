@@ -15,7 +15,13 @@
 
 **Given**: 任意の jobs root
 **When**: `agent-exec kill ..` または `agent-exec status ""` を実行する
-**Then**: exit code 1 と `error.code="job_not_found"` が返り、シグナルは送られない
+**Then**: exit code 1 と `error.code="job_not_found"` が返る
+
+#### Scenario: delete "" はジョブを削除しない
+
+**Given**: jobs root にジョブが1件ある
+**When**: `agent-exec delete ""` を実行する
+**Then**: exit code 1 と `error.code="job_not_found"` が返り、そのジョブディレクトリは残っている
 
 #### Scenario: 正しい ID と prefix は従来どおり解決される
 
