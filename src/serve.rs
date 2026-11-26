@@ -35,6 +35,8 @@ struct AppState {
     root: Option<String>,
     token: Option<String>,
     allow_origin: Option<String>,
+    /// Bound port when bound to loopback; enables the DNS-rebinding Host guard.
+    loopback_port: Option<u16>,
 }
 
 /// Returns true if the address is a loopback address.
@@ -101,6 +103,7 @@ async fn async_main(opts: ServeOpts, addr: std::net::SocketAddr) -> Result<()> {
         root: opts.root,
         token,
         allow_origin: opts.allow_origin,
+        loopback_port: is_loopback(&addr).then(|| addr.port()),
     });
 
     let mutating_routes = Router::new()
@@ -127,6 +130,10 @@ async fn async_main(opts: ServeOpts, addr: std::net::SocketAddr) -> Result<()> {
     let mut router = Router::new()
         .merge(mutating_routes)
         .merge(readonly_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            host_guard_middleware,
+        ))
         .with_state(state.clone());
 
     if let Some(ref origin) = state.allow_origin {
@@ -167,6 +174,18 @@ async fn auth_middleware(
     request: Request,
     next: Next,
 ) -> AxumResponse {
+    // A foreign Origin means a browser page on another site (CORS simple
+    // requests skip preflight), so reject it before the token check.
+    if let Some(origin) = request.headers().get(axum::http::header::ORIGIN)
+        && origin.to_str().ok() != state.allow_origin.as_deref()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "request Origin is not allowed",
+        );
+    }
+
     if let Some(ref expected) = state.token {
         let auth_header = request
             .headers()
@@ -183,6 +202,32 @@ async fn auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "missing or invalid Bearer token",
+            );
+        }
+    }
+
+    next.run(request).await
+}
+
+/// DNS-rebinding guard: on a loopback bind only loopback Host values are accepted.
+async fn host_guard_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> AxumResponse {
+    if let Some(port) = state.loopback_port
+        && let Some(host) = request.headers().get(axum::http::header::HOST)
+    {
+        let allowed = host.to_str().is_ok_and(|h| {
+            h == format!("127.0.0.1:{port}")
+                || h == format!("[::1]:{port}")
+                || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        });
+        if !allowed {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "host_not_allowed",
+                "request Host is not allowed",
             );
         }
     }
@@ -835,10 +880,19 @@ mod tests {
     }
 
     fn test_app(token: Option<&str>) -> Router {
+        test_app_with(token, None, None)
+    }
+
+    fn test_app_with(
+        token: Option<&str>,
+        allow_origin: Option<&str>,
+        loopback_port: Option<u16>,
+    ) -> Router {
         let state = Arc::new(AppState {
             root: None,
             token: token.map(|t| t.to_string()),
-            allow_origin: None,
+            allow_origin: allow_origin.map(|o| o.to_string()),
+            loopback_port,
         });
         Router::new()
             .route("/test", get(|| async { "ok" }))
@@ -846,7 +900,80 @@ mod tests {
                 state.clone(),
                 auth_middleware,
             ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                host_guard_middleware,
+            ))
             .with_state(state)
+    }
+
+    fn req_with(
+        name: &str,
+        value: axum::http::HeaderValue,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri("/test")
+            .header(name, value)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serve_guard_non_utf8_origin_is_rejected() {
+        let origin = axum::http::HeaderValue::from_bytes(b"\xff").unwrap();
+        let resp = test_app_with(None, Some("https://example.com"), None)
+            .oneshot(req_with("Origin", origin))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn serve_guard_null_origin_is_rejected() {
+        let resp = test_app(None)
+            .oneshot(req_with("Origin", "null".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn serve_guard_allowed_origin_passes() {
+        let resp = test_app_with(None, Some("https://example.com"), None)
+            .oneshot(req_with("Origin", "https://example.com".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn serve_guard_host_mismatch_is_rejected() {
+        let app = test_app_with(None, None, Some(19263));
+        let resp = app
+            .clone()
+            .oneshot(req_with("Host", "evil.example:19263".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        for ok in [
+            "localhost:19263",
+            "LocalHost:19263",
+            "127.0.0.1:19263",
+            "[::1]:19263",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(req_with("Host", ok.parse().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{ok}");
+        }
+        // Non-loopback bind: no Host guard.
+        let resp = test_app_with(None, None, None)
+            .oneshot(req_with("Host", "evil.example:19263".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     fn req(uri: &str, auth: Option<&str>) -> axum::http::Request<axum::body::Body> {

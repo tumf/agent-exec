@@ -1053,3 +1053,135 @@ fn mutable_abandonment_cors_preflight_admits_put_and_delete() {
         );
     }
 }
+
+// ── serve guard: Origin / Host checks ──────────────────────────────────────────
+
+/// Issue a request with extra raw `Name: value` headers (no default Content-Type).
+fn send_with_headers(
+    url: &str,
+    method: &str,
+    body: &str,
+    headers: &[&str],
+) -> (u16, serde_json::Value) {
+    let mut args = vec![
+        "-s".to_string(),
+        "-w".to_string(),
+        "\n%{http_code}".to_string(),
+        "-X".to_string(),
+        method.to_string(),
+    ];
+    for h in headers {
+        args.push("-H".to_string());
+        args.push(h.to_string());
+    }
+    if !body.is_empty() {
+        args.push("--data".to_string());
+        args.push(body.to_string());
+    }
+    args.push(url.to_string());
+    let output = Command::new("curl")
+        .args(&args)
+        .output()
+        .unwrap_or_else(|e| panic!("curl {method}: {e}"));
+    parse_curl_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+const EVIL_ORIGIN: &str = "Origin: https://evil.example";
+
+#[test]
+fn serve_guard_foreign_origin_exec_is_rejected() {
+    let srv = ServeProcess::start();
+    let (status, body) = send_with_headers(
+        &srv.url("/exec"),
+        "POST",
+        r#"{"command":["echo","pwned"]}"#,
+        &["Content-Type: text/plain", EVIL_ORIGIN],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "origin_not_allowed");
+    assert_eq!(abandon_job_after_job_dirs(srv.root_path()), 0);
+}
+
+#[test]
+fn serve_guard_foreign_origin_kill_and_abandon_are_rejected() {
+    let srv = ServeProcess::start();
+    let (status, body) = post_json(
+        &srv.url("/exec"),
+        r#"{"command":["sleep","30"],"wait":false}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let id = body["job_id"].as_str().expect("job_id").to_string();
+
+    let json = "Content-Type: application/json";
+    for (method, path, payload) in [
+        ("POST", format!("/kill/{id}"), ""),
+        (
+            "PUT",
+            format!("/abandon/{id}"),
+            r#"{"abandon_in":0,"acknowledge_result_loss":true}"#,
+        ),
+        ("DELETE", format!("/abandon/{id}"), ""),
+    ] {
+        let (status, body) =
+            send_with_headers(&srv.url(&path), method, payload, &[json, EVIL_ORIGIN]);
+        assert_eq!(status, 403, "{method} {path}: {body}");
+        assert_eq!(body["error"]["code"], "origin_not_allowed");
+    }
+
+    let (status, body) = get_json(&srv.url(&format!("/status/{id}")));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "running", "{body}");
+
+    let (status, body) = post_json(&srv.url(&format!("/kill/{id}")), "");
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn serve_guard_foreign_origin_rejected_even_with_valid_token() {
+    let srv = ServeProcessBuilder::new().token("secret").start();
+    let (status, body) = send_with_headers(
+        &srv.url("/exec"),
+        "POST",
+        r#"{"command":["echo","hi"]}"#,
+        &[
+            "Content-Type: application/json",
+            "Authorization: Bearer secret",
+            EVIL_ORIGIN,
+        ],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "origin_not_allowed");
+}
+
+#[test]
+fn serve_guard_allowed_and_absent_origin_pass() {
+    let srv = ServeProcessBuilder::new()
+        .allow_origin("https://example.com")
+        .start();
+    let payload = r#"{"command":["echo","hi"]}"#;
+    let (status, body) = send_with_headers(
+        &srv.url("/exec"),
+        "POST",
+        payload,
+        &[
+            "Content-Type: application/json",
+            "Origin: https://example.com",
+        ],
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post_json(&srv.url("/exec"), payload);
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn serve_guard_foreign_host_is_rejected_on_loopback() {
+    let srv = ServeProcess::start();
+    let host = format!("Host: evil.example:{}", srv.port);
+    for path in ["/health", "/status/0"] {
+        let (status, body) = send_with_headers(&srv.url(path), "GET", "", &[&host]);
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "host_not_allowed");
+    }
+    let (status, body) = get_json(&srv.url("/health"));
+    assert_eq!(status, 200, "{body}");
+}
