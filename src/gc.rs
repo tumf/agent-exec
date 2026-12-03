@@ -1,6 +1,7 @@
 //! Implementation of the `gc` sub-command and shared auto-GC engine.
 
 use anyhow::{Result, anyhow};
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -154,25 +155,26 @@ fn run_gc_with_lock(root: &Path, policy: &GcPolicy) -> Result<GcOutcome> {
         return run_gc(root, policy);
     }
 
+    // An OS file lock, not file existence: a killed run releases it, so a
+    // leftover `.gc.lock` can never disable auto-gc for good.
     let lock_path = root.join(".gc.lock");
-    let lock = std::fs::OpenOptions::new()
+    let lock_file = std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(&lock_path);
-
-    let lock_file = match lock {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| anyhow!("open auto-gc lock {}: {e}", lock_path.display()))?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
             debug!(path = %lock_path.display(), "auto-gc lock already held; skipping");
             return Ok(empty_outcome());
         }
-        Err(e) => return Err(anyhow!("create auto-gc lock {}: {e}", lock_path.display())),
-    };
-
-    let result = run_gc(root, policy);
-    drop(lock_file);
-    let _ = std::fs::remove_file(&lock_path);
-    result
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(anyhow!("lock auto-gc lock {}: {e}", lock_path.display()));
+        }
+    }
+    run_gc(root, policy)
 }
 
 fn empty_outcome() -> GcOutcome {
@@ -204,7 +206,7 @@ fn run_gc(root: &Path, policy: &GcPolicy) -> Result<GcOutcome> {
         .unwrap_or_default()
         .as_secs();
     let cutoff_secs = now_secs.saturating_sub(retention_secs);
-    let cutoff = format_rfc3339(cutoff_secs);
+    let cutoff = crate::run::format_rfc3339_pub(cutoff_secs);
 
     let mut scanned_dirs = 0u64;
     let mut out_of_scope = 0u64;
@@ -213,10 +215,15 @@ fn run_gc(root: &Path, policy: &GcPolicy) -> Result<GcOutcome> {
 
     let mut candidates = Vec::<Candidate>::new();
 
-    let read_dir = std::fs::read_dir(root)
-        .map_err(|e| anyhow!("failed to read root directory {}: {}", root.display(), e))?;
+    let mut entries: Vec<_> = std::fs::read_dir(root)
+        .map_err(|e| anyhow!("failed to read root directory {}: {}", root.display(), e))?
+        .collect();
+    // A bounded scan must not see the same directory-order prefix every time.
+    if policy.scan_limit.is_some() {
+        entries.shuffle(&mut rand::thread_rng());
+    }
 
-    for entry in read_dir {
+    for entry in entries {
         let entry = match entry {
             Ok(v) => v,
             Err(e) => {
@@ -407,19 +414,20 @@ fn run_gc(root: &Path, policy: &GcPolicy) -> Result<GcOutcome> {
     })
 }
 
+/// Parse `30d` / `24h` / `60m` / `3600s` into seconds. A bare number is rejected
+/// (is `7` days or seconds?), as is a value that overflows.
 pub fn parse_duration(s: &str) -> Option<u64> {
     let s = s.trim();
-    if let Some(n) = s.strip_suffix('d') {
-        n.parse::<u64>().ok().map(|v| v * 86_400)
+    let (n, unit) = if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400)
     } else if let Some(n) = s.strip_suffix('h') {
-        n.parse::<u64>().ok().map(|v| v * 3_600)
+        (n, 3_600)
     } else if let Some(n) = s.strip_suffix('m') {
-        n.parse::<u64>().ok().map(|v| v * 60)
-    } else if let Some(n) = s.strip_suffix('s') {
-        n.parse::<u64>().ok()
+        (n, 60)
     } else {
-        s.parse::<u64>().ok()
-    }
+        (s.strip_suffix('s')?, 1)
+    };
+    n.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 fn is_older_than(ts: &str, cutoff: &str) -> bool {
@@ -446,66 +454,6 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn format_rfc3339(secs: u64) -> String {
-    let mut s = secs;
-    let seconds = s % 60;
-    s /= 60;
-    let minutes = s % 60;
-    s /= 60;
-    let hours = s % 24;
-    s /= 24;
-
-    let mut days = s;
-    let mut year = 1970u64;
-    loop {
-        let days_in_year = if is_leap(year) { 366 } else { 365 };
-        if days < days_in_year {
-            break;
-        }
-        days -= days_in_year;
-        year += 1;
-    }
-
-    let leap = is_leap(year);
-    let month_days: [u64; 12] = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 0usize;
-    for (i, &d) in month_days.iter().enumerate() {
-        if days < d {
-            month = i;
-            break;
-        }
-        days -= d;
-    }
-    let day = days + 1;
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year,
-        month + 1,
-        day,
-        hours,
-        minutes,
-        seconds
-    )
-}
-
-fn is_leap(year: u64) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +466,47 @@ mod tests {
     #[test]
     fn parse_duration_invalid() {
         assert!(parse_duration("abc").is_none());
+        // Bare numbers are ambiguous (`7` was silently 7 seconds) and overflow is rejected.
+        assert!(parse_duration("7").is_none());
+        assert!(parse_duration(&format!("{}d", u64::MAX)).is_none());
+        assert_eq!(parse_duration("3600s"), Some(3600));
+    }
+
+    fn write_job(root: &Path, id: &str, status: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = "2020-01-01T00:00:00Z";
+        let state = serde_json::json!({
+            "job": { "id": id, "status": status, "started_at": ts },
+            "result": { "exit_code": 0, "signal": null, "duration_ms": 1 },
+            "pid": null, "finished_at": ts, "updated_at": ts, "logs_drained": true
+        });
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    }
+
+    #[test]
+    fn auto_gc_ignores_leftover_lock_file_and_samples_beyond_a_fixed_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // A `.gc.lock` left behind by a killed run must not disable auto-gc.
+        std::fs::write(root.join(".gc.lock"), b"").unwrap();
+        for id in ["r1", "r2", "r3", "r4"] {
+            write_job(root, id, "running");
+        }
+        write_job(root, "expired", "exited");
+        let cfg = AutoGcConfig {
+            scan_limit: 1,
+            ..AutoGcConfig::default()
+        };
+        // With a fixed directory order a 1-entry scan could miss `expired` forever.
+        for _ in 0..60 {
+            if !root.join("expired").exists() {
+                break;
+            }
+            maybe_run_auto_gc(root, &cfg);
+        }
+        assert!(!root.join("expired").exists());
+        assert!(root.join("r1").exists());
     }
 
     #[test]

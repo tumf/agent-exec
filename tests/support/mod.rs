@@ -43,6 +43,12 @@ impl McpProcess {
     }
 
     pub fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(id, method, params);
+        self.read_frame()
+    }
+
+    /// Send a request without reading its response (see [`Self::read_frame`]).
+    pub fn send(&mut self, id: u64, method: &str, params: Value) {
         writeln!(
             self.child.stdin.as_mut().expect("stdin"),
             "{}",
@@ -51,6 +57,10 @@ impl McpProcess {
             })
         )
         .expect("send request");
+    }
+
+    /// Read the next JSON-RPC frame, whichever request it answers.
+    pub fn read_frame(&mut self) -> Value {
         let mut line = String::new();
         self.stdout.read_line(&mut line).expect("read response");
         serde_json::from_str(line.trim()).expect("JSON-RPC stdout frame")

@@ -197,8 +197,6 @@ pub struct SpawnSupervisorParams {
     pub abandon_job_after_ms: u64,
     pub kill_after_ms: u64,
     pub cwd: Option<String>,
-    /// Real (unmasked) KEY=VALUE env var pairs.
-    pub env_vars: Vec<String>,
     pub env_files: Vec<String>,
     pub inherit_env: bool,
     pub stdin_file: Option<String>,
@@ -227,19 +225,20 @@ pub fn resolve_stdin_source(
 /// Decide the stdin source for a `run` invocation from already-known tty state.
 ///
 /// Explicit `--stdin` / `--stdin-file` stay authoritative. Only when neither is
-/// present and caller stdin is not a terminal does `run` capture it implicitly,
-/// so `producer | agent-exec run -- consumer` forwards bytes without requiring
-/// `--stdin -`. A tty caller stdin is never read, keeping `run` non-interactive.
+/// present and caller stdin is a pipe or regular file does `run` capture it
+/// implicitly, so `producer | agent-exec run -- consumer` forwards bytes without
+/// requiring `--stdin -`. Any other caller stdin (`ignore_caller_stdin`: a tty,
+/// or a socket that may never reach EOF) is never read.
 ///
-/// Kept separate from the tty probe so the decision is unit-testable.
+/// Kept separate from the stdin probe so the decision is unit-testable.
 pub fn resolve_run_stdin_source_with_tty(
     stdin: Option<String>,
     stdin_file: Option<String>,
-    stdin_is_tty: bool,
+    ignore_caller_stdin: bool,
 ) -> Option<StdinSource> {
     match resolve_stdin_source(stdin, stdin_file) {
         Some(explicit) => Some(explicit),
-        None if stdin_is_tty => None,
+        None if ignore_caller_stdin => None,
         None => Some(StdinSource::ImplicitCallerStdin),
     }
 }
@@ -252,7 +251,26 @@ pub fn resolve_run_stdin_source(
     stdin: Option<String>,
     stdin_file: Option<String>,
 ) -> Option<StdinSource> {
-    resolve_run_stdin_source_with_tty(stdin, stdin_file, std::io::stdin().is_terminal())
+    resolve_run_stdin_source_with_tty(stdin, stdin_file, !caller_stdin_is_pipe_or_file())
+}
+
+/// Implicit capture reads to EOF, so it is limited to stdin kinds that reach one.
+/// A socket (Node's default `child_process.spawn` stdin) can stay open forever.
+fn caller_stdin_is_pipe_or_file() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileTypeExt;
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        !std::io::stdin().is_terminal()
+    }
 }
 
 /// Reject `--stdin -` against an interactive terminal.
@@ -813,10 +831,6 @@ pub fn supervisor_argv(params: &SpawnSupervisorParams) -> Result<Vec<std::ffi::O
         argv.push("--env-file".into());
         argv.push(env_file.clone().into());
     }
-    for env_var in &params.env_vars {
-        argv.push("--env".into());
-        argv.push(env_var.clone().into());
-    }
     if !params.inherit_env {
         argv.push("--no-inherit-env".into());
     }
@@ -866,6 +880,10 @@ pub fn spawn_supervisor_process(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // Own process group: a caller that signals its whole group (timeout(1),
+    // agent tool cancellation) must not take the detached supervisor with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut supervisor_cmd, 0);
 
     let mut supervisor = match supervisor_cmd.spawn() {
         Ok(child) => child,
@@ -1034,9 +1052,9 @@ pub fn run_response(opts: RunOpts) -> Result<Response<RunData>> {
         root: root.display().to_string(),
         env_keys,
         env_vars: masked_env_vars.clone(),
-        // For `run`, env_vars_runtime is not populated because the supervisor
-        // is spawned immediately with the real values; no deferred start needed.
-        env_vars_runtime: vec![],
+        // Real values (meta.json is 0600): the supervisor reads them from here
+        // instead of argv, and `restart` relaunches with them.
+        env_vars_runtime: opts.env_vars.clone(),
         mask: opts.mask.clone(),
         cwd: Some(effective_cwd),
         notification,
@@ -1087,9 +1105,8 @@ pub fn run_response(opts: RunOpts) -> Result<Response<RunData>> {
         None => default_supervisor_exe()?,
     };
 
-    // Spawn the supervisor using the shared helper.
-    // Note: masking is handled by `run` (meta.json + JSON response). The supervisor
-    // receives the real env var values so the child process can use them as intended.
+    // Spawn the supervisor using the shared helper. It reads the real env values
+    // from meta.json `env_vars_runtime`, never from argv (visible in `ps`).
     let (_supervisor_pid, _started_at) = spawn_supervisor_process(
         &job_dir,
         SpawnSupervisorParams {
@@ -1100,7 +1117,6 @@ pub fn run_response(opts: RunOpts) -> Result<Response<RunData>> {
             abandon_job_after_ms: opts.abandon_job_after_ms,
             kill_after_ms: opts.kill_after_ms,
             cwd: opts.cwd.map(|s| s.to_string()),
-            env_vars: opts.env_vars.clone(),
             env_files: opts.env_files.clone(),
             inherit_env: opts.inherit_env,
             stdin_file: stdin_file.clone(),
@@ -1202,7 +1218,8 @@ pub struct SuperviseOpts<'a> {
     pub kill_after_ms: u64,
     /// Working directory for the child process.
     pub cwd: Option<&'a str>,
-    /// Environment variables as KEY=VALUE strings (real values, not masked).
+    /// Extra KEY=VALUE pairs applied after meta.json `env_vars_runtime`.
+    /// Only an older launcher passes these (on argv); new launchers leave it empty.
     pub env_vars: Vec<String>,
     /// Paths to env files, applied in order.
     pub env_files: Vec<String>,
@@ -1219,6 +1236,12 @@ pub struct SuperviseOpts<'a> {
     pub notify_file: Option<String>,
     /// Resolved shell wrapper argv used to execute command strings.
     pub shell_wrapper: Vec<String>,
+}
+
+/// Deadline `seconds` after `start`; `None` (no deadline) when it is beyond what
+/// `Instant` can represent, so a huge `--until` behaves like `--forever`.
+pub fn observation_deadline(start: std::time::Instant, seconds: u64) -> Option<std::time::Instant> {
+    start.checked_add(std::time::Duration::from_secs(seconds))
 }
 
 /// Resolve the effective working directory for a job.
@@ -1239,7 +1262,7 @@ pub fn observe_inline_output(
         if forever {
             None
         } else {
-            Some(started + std::time::Duration::from_secs(until_seconds))
+            observation_deadline(started, until_seconds)
         }
     } else {
         Some(started)
@@ -1247,15 +1270,9 @@ pub fn observe_inline_output(
 
     if wait {
         loop {
-            let state = job_dir.read_state()?;
-            let has_output = std::fs::metadata(job_dir.stdout_path())
-                .map(|m| m.len() > 0)
-                .unwrap_or(false)
-                || std::fs::metadata(job_dir.stderr_path())
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false);
-
-            if !state.status().is_non_terminal() || has_output {
+            // Output alone is no reason to return: a command that prints and then
+            // fails must still be observed as failed within the budget.
+            if !job_dir.read_state()?.status().is_non_terminal() {
                 break;
             }
 
@@ -1522,6 +1539,11 @@ impl OutputMatchChecker {
     }
 }
 
+/// Longest `full.log` line before a newline-free stream is split (keeps the
+/// supervisor's memory bounded). A split can cut a UTF-8 char; `stdout.log` /
+/// `stderr.log` still hold the raw bytes.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
 /// Stream bytes from a child process output pipe to an individual log file and
 /// to the shared `full.log`.
 ///
@@ -1561,9 +1583,10 @@ fn stream_to_logs<R, F>(
                 let chunk = &buf[..n];
                 // Write raw bytes to the individual log (captures partial lines too).
                 let _ = log_file.write_all(chunk);
-                // Accumulate bytes for full.log line formatting.
+                // Accumulate bytes for full.log line formatting. A line longer than
+                // MAX_LINE_BYTES is flushed in pieces so newline-free output stays bounded.
                 for &b in chunk {
-                    if b == b'\n' {
+                    if b == b'\n' || line_buf.len() >= MAX_LINE_BYTES {
                         let line = String::from_utf8_lossy(&line_buf);
                         if let Ok(mut fl) = full_log.lock() {
                             let ts = now_rfc3339();
@@ -1573,7 +1596,8 @@ fn stream_to_logs<R, F>(
                             f(&line);
                         }
                         line_buf.clear();
-                    } else {
+                    }
+                    if b != b'\n' {
                         line_buf.push(b);
                     }
                 }
@@ -1798,8 +1822,9 @@ fn supervise_inner(opts: SuperviseOpts, job_dir: &JobDir, acknowledged: &mut boo
         }
     }
 
-    // Apply --env KEY=VALUE overrides (applied after env-files).
-    for env_var in &opts.env_vars {
+    // Apply --env KEY=VALUE overrides (applied after env-files). `opts.env_vars`
+    // is only non-empty when an older launcher still passed `--env` on argv.
+    for env_var in meta.env_vars_runtime.iter().chain(&opts.env_vars) {
         let (k, v) = parse_env_var(env_var);
         child_cmd.env(&k, &v);
     }
@@ -2121,9 +2146,10 @@ fn supervise_inner(opts: SuperviseOpts, job_dir: &JobDir, acknowledged: &mut boo
                     let pd_ms = pd.as_millis() as u64;
                     let poll_ms = poll_interval.as_millis() as u64;
                     if elapsed_ms % pd_ms < poll_ms {
-                        // Read, update updated_at, write back atomically so concurrent
-                        // status/wait/run observers never parse a truncated state file.
-                        if let Ok(mut st) = watcher_job_dir.read_state() {
+                        // Hold the completion lock across read-modify-write so a
+                        // stale `running` can never overwrite the terminal state.
+                        let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !*done && let Ok(mut st) = watcher_job_dir.read_state() {
                             st.updated_at = now_rfc3339();
                             let _ = watcher_job_dir.write_state(&st);
                         }
@@ -2685,6 +2711,29 @@ fn assign_to_job_object(job_id: &str, pid: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_to_logs_bounds_newline_free_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let full_log = std::sync::Arc::new(std::sync::Mutex::new(
+            std::fs::File::create(dir.path().join("full.log")).unwrap(),
+        ));
+        let input = vec![b'x'; 3 * MAX_LINE_BYTES + 10];
+        let longest = std::cell::Cell::new(0usize);
+        stream_to_logs(
+            input.as_slice(),
+            &dir.path().join("stdout.log"),
+            full_log,
+            "STDOUT",
+            Some(|line: &str| longest.set(longest.get().max(line.len()))),
+        );
+        assert_eq!(longest.get(), MAX_LINE_BYTES);
+        // The per-stream log still holds every raw byte.
+        assert_eq!(
+            std::fs::read(dir.path().join("stdout.log")).unwrap().len(),
+            input.len()
+        );
+    }
 
     #[test]
     fn abandon_job_after_zero_needs_no_acknowledgement() {

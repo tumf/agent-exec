@@ -265,7 +265,7 @@ agent-exec start "$JOB"
 
 ### Persisted environment
 
-Values passed through `create --env KEY=VALUE` are durable configuration. The real values are stored in `meta.json` for the later `start`, while the display-oriented `env_vars` metadata applies `--mask`. Use `--env-file FILE` when values should be read from a file at `start` time instead of being stored directly in the job definition.
+Values passed through `run --env KEY=VALUE` or `create --env KEY=VALUE` are durable configuration. The real values are stored in `meta.json` (mode `0600`) for the supervisor, a later `start`, and `restart`, while the display-oriented `env_vars` metadata applies `--mask`. The values are never passed on a process command line, where other users could read them through `ps`. Use `--env-file FILE` when values should be read from a file at `start` time instead of being stored directly in the job definition.
 
 `--mask KEY` only replaces the named `--env` value in display-oriented environment metadata and response fields. It does not redact child `stdout`, child `stderr`, persisted logs, notification payload content, or values loaded from `--env-file`. A child process that prints a secret will expose it in its output. Do not treat `--mask` as a general secret-filtering mechanism.
 
@@ -363,7 +363,7 @@ Common options:
 | `--stdin-file <PATH>` | None | Copy file content to job-local input; takes precedence over automatic detection. |
 | `--stdin-max-bytes <BYTES>` | 64 MiB | Limit materialized input size, including automatically forwarded input. |
 | `--wait [true|false]` | `true` | Enable inline observation. A bare `--wait` means `true`. |
-| `--until <SECONDS>` | `10` | Bound inline observation. |
+| `--until <SECONDS>` | `10` | Bound inline observation. Observation ends when the job becomes terminal or the budget runs out, not when the first output appears. |
 | `--forever` | `false` | Observe until the job becomes terminal. |
 | `--no-wait` | `false` | Return without observation. |
 | `--max-bytes <BYTES>` | `65536` | Limit the head excerpt from each stream. |
@@ -393,9 +393,9 @@ agent-exec run --stdin "abc" -- cat
 agent-exec run --stdin-file ./input.txt -- cat
 ```
 
-When neither `--stdin` nor `--stdin-file` is given, `run` reads its own stdin to EOF only if that stdin is not a terminal. The bytes go through the same path as `--stdin -`: they are materialized into `<job-directory>/stdin.bin`, recorded in `meta.json.stdin_file`, and bounded by `--stdin-max-bytes`. Input above that limit fails before the job launches with `error.code` set to `stdin_too_large`.
+When neither `--stdin` nor `--stdin-file` is given, `run` reads its own stdin to EOF only if that stdin is a pipe or a regular file. A terminal, a socket (such as the default stdin of Node's `child_process.spawn`), or another device is never read, because it may never reach EOF. The bytes go through the same path as `--stdin -`: they are materialized into `<job-directory>/stdin.bin`, recorded in `meta.json.stdin_file`, and bounded by `--stdin-max-bytes`. Input above that limit fails before the job launches with `error.code` set to `stdin_too_large`.
 
-`--stdin` and `--stdin-file` are authoritative: when either is present, caller stdin is not read implicitly. When stdin is a terminal and no stdin option is given, `run` does not read it, does not block, and the child receives null stdin. Automatic detection applies to `run` only; `create`, `start`, `restart`, and the MCP surfaces stay explicit-only.
+`--stdin` and `--stdin-file` are authoritative: when either is present, caller stdin is not read implicitly. When stdin is a terminal, a socket, or another device and no stdin option is given, `run` does not read it, does not block, and the child receives null stdin. Automatic detection applies to `run` only; `create`, `start`, `restart`, and the MCP surfaces stay explicit-only.
 
 If `--stdin -` receives a terminal instead of redirected input, the command fails with `error.code` set to `stdin_required`.
 
@@ -531,7 +531,7 @@ Rust API note: `RunData` and `CreateData` carry a `root: String` field marked `#
 agent-exec kill [--signal <NAME>] [--no-wait] <JOB_ID>
 ```
 
-The default signal is `TERM`; accepted names are `TERM`, `INT`, `KILL`, `HUP`, `USR1`, and `USR2`. By default, `kill` briefly observes the result; `--no-wait` skips that observation.
+The default signal is `TERM`; accepted names are `TERM`, `INT`, `KILL`, `HUP`, `USR1`, and `USR2`, case-insensitive and with an optional `SIG` prefix (`SIGHUP`). Any other name sends `KILL`. By default, `kill` briefly observes the result; `--no-wait` skips that observation.
 
 ### `abandon set` / `abandon clear`: change a running job's deadline
 
@@ -626,7 +626,7 @@ Selection is order-dependent: age eligibility is established first, `--max-jobs`
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--older-than <DURATION>` | `30d` | Build the age-eligible terminal pool. Accepted suffixes are `d`, `h`, `m`, and `s`. |
+| `--older-than <DURATION>` | `30d` | Build the age-eligible terminal pool. A suffix is required: `d`, `h`, `m`, or `s` (a bare `7` is rejected). The same rule applies to `--auto-gc-older-than` and the `older_than` setting. |
 | `--max-jobs <N>` | None | Apply count policy within the age-eligible pool. |
 | `--max-bytes <BYTES>` | None | Apply oldest-first byte policy within the age-eligible pool. |
 | `--dry-run` | `false` | Report aggregate effects without deleting directories. |
@@ -688,7 +688,7 @@ The response contains the JSON Schema document for CLI response types, its schem
 
 ### `install-skills`: install the embedded skill
 
-`install-skills` installs only the embedded `agent-exec` skill into `.agents/skills/` or `.claude/skills/` and updates the corresponding `.skill-lock.json`. It is not a general skill installer and does not accept external sources.
+`install-skills` installs only the embedded `agent-exec` skill into `.agents/skills/` or `.claude/skills/` and adds or replaces only its own entry in the corresponding `.skill-lock.json`. Other skills and keys in that file, including lock files written by other installers, are kept; a lock file that is not valid JSON is reported as an error and left unchanged. It is not a general skill installer and does not accept external sources.
 
 ```bash
 agent-exec install-skills
@@ -703,7 +703,7 @@ After a successful launch, `run`, `start`, and `restart` perform bounded, best-e
 - Default retention is `30d`.
 - `created`, `running`, and unreadable-state jobs are preserved.
 - Cleanup failure does not fail the launch command.
-- Scan and deletion limits bound launch-time work.
+- Scan and deletion limits bound launch-time work. Each run inspects a random sample of the jobs root, so repeated launches eventually reach every job.
 
 Per-invocation controls are `--no-auto-gc`, `--auto-gc-older-than`, `--auto-gc-max-jobs`, and `--auto-gc-max-bytes`. The `[gc]` section of the configuration file sets the defaults; see [Configuration](#configuration). CLI values override configuration for that invocation.
 
@@ -793,7 +793,7 @@ On a loopback bind, every endpoint (including `GET /health`) rejects a `Host` he
 | `POST` | `/exec` | `run` | Starts a job and returns the same response as `run`. |
 | `GET` | `/status/{id}` | `status` | Returns job status. |
 | `GET` | `/tail/{id}` | `tail` | Returns bounded `stdout` and `stderr` tails. |
-| `GET` | `/wait/{id}` | `wait --forever` | Blocks until a terminal state and returns bounded stdout/stderr output metadata. Returns HTTP 409 with `job_observation_inconsistent` when saved running state conflicts with process observation. |
+| `GET` | `/wait/{id}` | `wait` | Waits like `wait`: up to `?until=<SECONDS>` (default `30`), or until a terminal state with `?forever=true`, and returns bounded stdout/stderr output metadata. Returns HTTP 409 with `job_observation_inconsistent` when saved running state conflicts with process observation. |
 | `POST` | `/kill/{id}` | `kill` | Sends `TERM`; `?no_wait=true` skips observation. |
 | `PUT` | `/abandon/{id}` | `abandon set` | Replaces a running job's abandonment deadline. |
 | `DELETE` | `/abandon/{id}` | `abandon clear` | Removes a running job's abandonment deadline. |

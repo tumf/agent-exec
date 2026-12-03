@@ -6,7 +6,7 @@
 use anyhow::Result;
 
 use crate::schema::{InstallSkillsData, InstalledSkillSummary, Response};
-use crate::skills::{LockEntry, LockFile, install_builtin, now_rfc3339, resolve_root_dir};
+use crate::skills::{LockEntry, install_builtin, resolve_root_dir, upsert_lock_entry};
 
 /// Options for the `install-skills` subcommand.
 pub struct InstallSkillsOpts {
@@ -26,15 +26,13 @@ pub fn execute(opts: InstallSkillsOpts) -> Result<()> {
     let installed = install_builtin(&root_dir)?;
 
     let lock_path = root_dir.join(".skill-lock.json");
-    let mut lock = LockFile::read(&lock_path)?;
     let entry = LockEntry {
         name: installed.name.clone(),
         source_type: installed.source_type.clone(),
-        installed_at: now_rfc3339(),
+        installed_at: crate::run::now_rfc3339_pub(),
         path: installed.path.to_string_lossy().into_owned(),
     };
-    lock.upsert(entry);
-    lock.write(&lock_path)?;
+    upsert_lock_entry(&lock_path, &entry)?;
 
     // Build and print the response.
     let data = InstallSkillsData {

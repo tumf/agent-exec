@@ -76,10 +76,8 @@ pub fn execute(opts: StartOpts) -> Result<()> {
         crate::config::default_shell_wrapper()
     };
 
-    // Use the persisted runtime env vars (unmasked) for the supervisor call.
-    // env_vars_runtime stores the actual KEY=VALUE pairs written by `create`; this
-    // ensures that `--mask KEY` only redacts the display/metadata view while the real
-    // value is still applied to the child process environment at start time.
+    // The supervisor applies meta.json `env_vars_runtime` (real values written by
+    // `create`), so `--mask KEY` only redacts the display view.
     // env_files are re-read here (deferred loading) so file contents reflect the
     // current state of the files at start time, not at create time.
 
@@ -93,7 +91,6 @@ pub fn execute(opts: StartOpts) -> Result<()> {
             abandon_job_after_ms,
             kill_after_ms: meta.kill_after_ms,
             cwd: meta.cwd.clone(),
-            env_vars: meta.env_vars_runtime.clone(),
             env_files: meta.env_files.clone(),
             inherit_env: meta.inherit_env,
             stdin_file: meta.stdin_file.clone(),

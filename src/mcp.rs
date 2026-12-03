@@ -52,6 +52,7 @@ pub async fn serve(root: Option<String>) -> Result<()> {
         .map(|_| ())
 }
 
+#[derive(Clone)]
 struct Mcp {
     root: Option<String>,
     default_until_seconds: Option<u64>,
@@ -60,6 +61,18 @@ struct Mcp {
 }
 
 impl Mcp {
+    /// Run a tool body on the blocking pool: `wait`/`run` sleep while observing,
+    /// and on the async workers they would stall every other request.
+    async fn blocking(
+        &self,
+        body: impl FnOnce(Self) -> Json<Value> + Send + 'static,
+    ) -> Json<Value> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || body(this))
+            .await
+            .unwrap_or_else(|e| tool_error(format!("tool task failed: {e}")))
+    }
+
     fn new(
         root: Option<String>,
         default_until_seconds: Option<u64>,
@@ -170,9 +183,7 @@ fn parse_until_seconds_env(name: &'static str) -> Result<Option<u64>> {
 
 fn supports_observation_duration(seconds: u64) -> bool {
     seconds <= MAX_OBSERVATION_SECONDS
-        && std::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(seconds))
-            .is_some()
+        && run::observation_deadline(std::time::Instant::now(), seconds).is_some()
 }
 
 fn parse_until_seconds_value(value: Option<&str>, name: &'static str) -> Result<Option<u64>> {
@@ -220,7 +231,7 @@ fn tool_error(message: impl Into<String>) -> Json<Value> {
     Json(json!({"isError": true, "message": message.into()}))
 }
 
-fn env_vars(
+pub(crate) fn env_vars(
     env: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<Vec<String>, String> {
     env.unwrap_or_default()
@@ -357,7 +368,11 @@ fn domain_error(error: anyhow::Error) -> ErrorResponse {
 #[tool_router]
 impl Mcp {
     #[tool(description = "Start a managed job through the canonical agent-exec lifecycle. The successful response carries both job_id and the absolute jobs root that owns it, so saving the result verbatim gives `agent-exec wait --from-json` a reference that selects the same job from any working directory.", output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>())]
-    fn run(&self, Parameters(params): Parameters<RunParams>) -> Json<Value> {
+    async fn run(&self, Parameters(params): Parameters<RunParams>) -> Json<Value> {
+        self.blocking(move |this| this.run_blocking(params)).await
+    }
+
+    fn run_blocking(&self, params: RunParams) -> Json<Value> {
         if params.command.is_empty() || params.command.iter().any(|value| value.is_empty()) {
             return tool_error("command must be a non-empty argv array");
         }
@@ -441,7 +456,12 @@ impl Mcp {
     }
 
     #[tool(description = "Get managed job status", output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>())]
-    fn status(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+    async fn status(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+        self.blocking(move |this| this.status_blocking(params))
+            .await
+    }
+
+    fn status_blocking(&self, params: JobParams) -> Json<Value> {
         envelope(status::status_response(status::StatusOpts {
             job_id: &params.job_id,
             root: self.root.as_deref(),
@@ -449,7 +469,11 @@ impl Mcp {
     }
 
     #[tool(description = "Read bounded managed job output tails", output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>())]
-    fn tail(&self, Parameters(params): Parameters<TailParams>) -> Json<Value> {
+    async fn tail(&self, Parameters(params): Parameters<TailParams>) -> Json<Value> {
+        self.blocking(move |this| this.tail_blocking(params)).await
+    }
+
+    fn tail_blocking(&self, params: TailParams) -> Json<Value> {
         envelope(tail::tail_response(tail::TailOpts {
             job_id: &params.job_id,
             root: self.root.as_deref(),
@@ -460,7 +484,11 @@ impl Mcp {
     }
 
     #[tool(description = "Wait for a managed job for at most the requested seconds", output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>())]
-    fn wait(&self, Parameters(params): Parameters<WaitParams>) -> Json<Value> {
+    async fn wait(&self, Parameters(params): Parameters<WaitParams>) -> Json<Value> {
+        self.blocking(move |this| this.wait_blocking(params)).await
+    }
+
+    fn wait_blocking(&self, params: WaitParams) -> Json<Value> {
         let until = match until_seconds(
             params.until,
             30,
@@ -483,7 +511,15 @@ impl Mcp {
         description = "WARNING: Gives up on the job, terminates it, and may permanently lose unfinished results. Use until to stop waiting without stopping the job. Replaces a running managed job's abandonment deadline, measured from durable acceptance",
         output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>()
     )]
-    fn set_abandonment(&self, Parameters(params): Parameters<SetAbandonmentParams>) -> Json<Value> {
+    async fn set_abandonment(
+        &self,
+        Parameters(params): Parameters<SetAbandonmentParams>,
+    ) -> Json<Value> {
+        self.blocking(move |this| this.set_abandonment_blocking(params))
+            .await
+    }
+
+    fn set_abandonment_blocking(&self, params: SetAbandonmentParams) -> Json<Value> {
         // Admission first: a rejected request must not reach the control record.
         if let Err(e) = crate::abandon::require_set_acknowledgement(
             params.acknowledge_result_loss.unwrap_or(false),
@@ -509,7 +545,12 @@ impl Mcp {
         description = "Remove a running managed job's abandonment deadline; non-destructive and never signals the job",
         output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>()
     )]
-    fn clear_abandonment(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+    async fn clear_abandonment(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+        self.blocking(move |this| this.clear_abandonment_blocking(params))
+            .await
+    }
+
+    fn clear_abandonment_blocking(&self, params: JobParams) -> Json<Value> {
         envelope(crate::abandon::update_response(
             crate::abandon::AbandonUpdateOpts {
                 job_id: &params.job_id,
@@ -520,7 +561,11 @@ impl Mcp {
     }
 
     #[tool(description = "Explicitly terminate a managed job with TERM", output_schema = rmcp::handler::server::tool::cached_schema_for_type::<McpResponseObject>())]
-    fn kill(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+    async fn kill(&self, Parameters(params): Parameters<JobParams>) -> Json<Value> {
+        self.blocking(move |this| this.kill_blocking(params)).await
+    }
+
+    fn kill_blocking(&self, params: JobParams) -> Json<Value> {
         envelope(kill::kill_response(kill::KillOpts {
             job_id: &params.job_id,
             root: self.root.as_deref(),

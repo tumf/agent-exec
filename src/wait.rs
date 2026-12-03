@@ -310,7 +310,7 @@ fn poll_until_terminal(
     let deadline = if budget.forever {
         None
     } else {
-        Some(Instant::now() + Duration::from_secs(budget.until_seconds))
+        crate::run::observation_deadline(Instant::now(), budget.until_seconds)
     };
     let mut streak = AbsenceStreak::default();
 
@@ -322,13 +322,15 @@ fn poll_until_terminal(
             return Ok(Response::new("wait", build_wait_data(job_dir, &state)));
         }
 
-        // The finite budget wins before any new observation detection.
+        // The finite budget wins before any new observation detection, including
+        // a terminal state whose logs never drain (supervisor died, disk full).
         if let Some(dl) = deadline
             && Instant::now() >= dl
-            && state.status().is_non_terminal()
         {
             let mut data = build_wait_data(job_dir, &state);
-            data.exit_code = None;
+            if state.status().is_non_terminal() {
+                data.exit_code = None;
+            }
             return Ok(Response::new("wait", data));
         }
 

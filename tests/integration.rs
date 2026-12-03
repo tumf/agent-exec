@@ -489,6 +489,35 @@ fn run_implicit_stdin_respects_stdin_max_bytes() {
     }
 }
 
+/// An open socket as caller stdin (Node's default `spawn`) never reaches EOF, so
+/// `run` must not read it implicitly and must return instead of hanging.
+#[cfg(unix)]
+#[test]
+fn run_does_not_read_open_socket_stdin() {
+    let h = TestHarness::new();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let mut child = std::process::Command::new(binary())
+        .args(["run", "--no-wait", "--", "echo", "hi"])
+        .env("AGENT_EXEC_ROOT", h.root())
+        .stdin(std::os::fd::OwnedFd::from(theirs))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn run");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().expect("poll run").is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("run blocked on an open socket stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().expect("collect run output");
+    drop(ours);
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).expect("run JSON");
+    assert_envelope(&v, "run", true);
+}
+
 #[test]
 fn create_does_not_capture_piped_stdin_implicitly() {
     let h = TestHarness::new();
@@ -926,6 +955,107 @@ fn kill_returns_json() {
     assert_envelope(&v, "kill", true);
     assert_eq!(v["job_id"].as_str().unwrap_or(""), job_id);
     assert!(v.get("signal").is_some(), "signal missing");
+}
+
+/// Signalling the caller's whole process group (timeout(1), an agent tool
+/// cancelling its command) must not kill the detached supervisor: the job keeps
+/// running, finishes, and its output is kept.
+#[cfg(unix)]
+#[test]
+fn caller_group_signal_does_not_kill_supervisor() {
+    use std::os::unix::process::CommandExt;
+    let h = TestHarness::new();
+    let mut launcher = Command::new(binary())
+        .args([
+            "run",
+            "--until",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            "sleep 2; echo done",
+        ])
+        .env("AGENT_EXEC_ROOT", h.root())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn launcher");
+
+    let job_dir = || {
+        std::fs::read_dir(h.root())
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("state.json").exists())
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let running = loop {
+        if let Some(dir) = job_dir()
+            && std::fs::read_to_string(dir.join("state.json"))
+                .unwrap_or_default()
+                .contains("\"running\"")
+        {
+            break dir;
+        }
+        assert!(std::time::Instant::now() < deadline, "job never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // SAFETY: signals only the launcher's own, freshly created process group.
+    unsafe { libc::kill(-(launcher.id() as libc::pid_t), libc::SIGTERM) };
+    let _ = launcher.wait();
+
+    let job_id = running.file_name().unwrap().to_str().unwrap().to_string();
+    let w = h.run(&["wait", &job_id]);
+    assert_eq!(w["state"], "exited", "{w}");
+    assert_eq!(w["exit_code"], 0, "{w}");
+    assert_eq!(w["stdout"], "done\n", "{w}");
+}
+
+/// A `--until` beyond what the clock can represent means "no deadline"; it must
+/// not panic after the job was already launched.
+#[test]
+fn huge_until_does_not_panic() {
+    let h = TestHarness::new();
+    let max = u64::MAX.to_string();
+    let run_v = h.run(&["run", "--until", &max, "--", "true"]);
+    assert_envelope(&run_v, "run", true);
+    assert_eq!(run_v["state"], "exited", "{run_v}");
+    let job_id = run_v["job_id"].as_str().unwrap();
+    let w = h.run(&["wait", "--until", &max, job_id]);
+    assert_envelope(&w, "wait", true);
+}
+
+/// `--signal SIGHUP` must deliver HUP (not the unknown-signal KILL fallback),
+/// so a job's HUP trap runs and the job exits normally.
+#[cfg(unix)]
+#[test]
+fn kill_signal_hup_reaches_job_trap() {
+    let h = TestHarness::new();
+    let run_v = h.run(&[
+        "run",
+        "--until",
+        "1",
+        "--",
+        "sh",
+        "-c",
+        "trap 'echo got-hup; exit 0' HUP; while :; do sleep 0.1; done",
+    ]);
+    let job_id = run_v["job_id"].as_str().unwrap().to_string();
+
+    let v = h.run(&["kill", "--signal", "SIGHUP", &job_id]);
+    assert_envelope(&v, "kill", true);
+    assert_eq!(v["signal"], "HUP", "SIG prefix must be stripped: {v}");
+
+    let w = h.run(&["wait", &job_id]);
+    assert_eq!(w["state"], "exited", "HUP trap must run, not SIGKILL: {w}");
+    assert_eq!(w["exit_code"], 0, "{w}");
+    let tail = h.run(&["tail", &job_id]);
+    assert!(
+        tail["stdout"].as_str().unwrap_or("").contains("got-hup"),
+        "{tail}"
+    );
 }
 
 #[test]
@@ -1522,11 +1652,57 @@ fn mask_replaces_env_var_value_with_stars() {
         has_masked,
         "expected SECRET_TOKEN=*** in meta.json env_vars, got: {meta_contents}"
     );
-    // The real secret value must NOT appear in meta.json.
-    assert!(
-        !meta_contents.contains("super_secret_value"),
-        "real secret value should not appear in meta.json: {meta_contents}"
+    // The real value is kept only in `env_vars_runtime` (so restart and the
+    // supervisor can use it), and meta.json is readable by the owner only.
+    assert_eq!(
+        meta["env_vars_runtime"],
+        serde_json::json!(["SECRET_TOKEN=super_secret_value"]),
+        "{meta_contents}"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "meta.json must be 0600, got {mode:o}");
+    }
+}
+
+/// `run --env` values survive `restart`, and the supervisor never receives them
+/// on its command line (visible to every user via `ps`).
+#[cfg(unix)]
+#[test]
+fn run_env_survives_restart_and_stays_off_argv() {
+    let h = TestHarness::new();
+    let run_v = h.run(&[
+        "run",
+        "--until",
+        "1",
+        "--env",
+        "FOO=argv-secret-4711",
+        "--mask",
+        "FOO",
+        "--",
+        "sh",
+        "-c",
+        "echo \"FOO=[$FOO]\"; sleep 3",
+    ]);
+    assert_envelope(&run_v, "run", true);
+    let job_id = run_v["job_id"].as_str().unwrap().to_string();
+    let ps = Command::new("ps")
+        .args(["-eo", "args"])
+        .output()
+        .expect("ps");
+    assert!(
+        !String::from_utf8_lossy(&ps.stdout).contains("argv-secret-4711"),
+        "env value leaked onto a process command line"
+    );
+    let w = h.run(&["wait", &job_id]);
+    assert_eq!(w["stdout"], "FOO=[argv-secret-4711]\n", "{w}");
+
+    let restart_v = h.run(&["restart", &job_id]);
+    assert_envelope(&restart_v, "restart", true);
+    let w = h.run(&["wait", &job_id]);
+    assert_eq!(w["stdout"], "FOO=[argv-secret-4711]\n", "{w}");
 }
 
 /// Spec (Acceptance #2): `run` JSON response must include masked env_vars field,
@@ -2759,6 +2935,34 @@ fn schema_wait_response_matches_wait_output_contract() {
     assert_eq!(properties["updated_at"]["type"], "string");
 }
 
+/// An installed binary (no `schema/` beside it) serves its own embedded schema,
+/// even when run inside another repository that has a `schema/` directory.
+#[test]
+fn schema_command_is_embedded_in_relocated_binary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin = tmp.path().join("bin").join("agent-exec");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::copy(binary(), &bin).expect("copy binary");
+    let other_repo = tmp.path().join("other");
+    std::fs::create_dir_all(other_repo.join("schema")).unwrap();
+    std::fs::write(
+        other_repo.join("schema").join("agent-exec.schema.json"),
+        r#"{"$comment":"someone else's schema"}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(&bin)
+        .arg("schema")
+        .current_dir(&other_repo)
+        .output()
+        .expect("run relocated binary");
+    assert!(output.status.success(), "{output:?}");
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).expect("schema JSON");
+    assert_envelope(&v, "schema", true);
+    assert_ne!(v["schema"]["$comment"], "someone else's schema");
+    assert!(v["schema"]["definitions"].is_object(), "{v}");
+}
+
 /// The published contract artifacts must agree with the compiled response types:
 /// the `schema` command serves the checked-in file verbatim, that file declares the
 /// current envelope version, and the schema 0.2 `notification` addition is optional
@@ -3219,6 +3423,53 @@ fn install_skills_embedded_source_succeeds() {
         lock_skills[0]["source_type"].as_str().is_some(),
         "lock skills[0].source_type must be present; got: {lock}"
     );
+}
+
+/// A lock file written by another installer (`skills` as a name-keyed map) keeps
+/// all of its entries and keys; an unreadable lock file is never overwritten.
+#[test]
+fn install_skills_preserves_foreign_lock_entries() {
+    let install_root = tempfile::tempdir().expect("create install root");
+    let agents_dir = install_root.path().join(".agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let lock_path = agents_dir.join(".skill-lock.json");
+    let foreign = serde_json::json!({
+        "version": 3,
+        "skills": {
+            "other-skill": { "source": "github:x/y", "sourceType": "github" },
+            "second": { "source": "github:x/z", "sourceType": "github" }
+        },
+        "dismissed": { "old": true }
+    });
+    std::fs::write(&lock_path, foreign.to_string()).unwrap();
+
+    let install = || {
+        std::process::Command::new(binary())
+            .args(["install-skills"])
+            .current_dir(install_root.path())
+            .env("HOME", install_root.path())
+            .output()
+            .expect("run binary")
+    };
+    assert!(install().status.success(), "install-skills must succeed");
+
+    let lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+    assert_eq!(lock["version"], 3, "{lock}");
+    assert_eq!(lock["dismissed"], foreign["dismissed"], "{lock}");
+    assert_eq!(
+        lock["skills"]["other-skill"],
+        foreign["skills"]["other-skill"]
+    );
+    assert_eq!(lock["skills"]["second"], foreign["skills"]["second"]);
+    assert_eq!(
+        lock["skills"]["agent-exec"]["source_type"], "embedded",
+        "{lock}"
+    );
+
+    std::fs::write(&lock_path, "{not json").unwrap();
+    assert!(!install().status.success(), "unreadable lock must fail");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), "{not json");
 }
 
 /// Task 4.2: repeated `install-skills` updates the same embedded skill lock entry.
@@ -8180,8 +8431,22 @@ fn compression_expansion_guard_applies_per_stream() {
     );
 }
 
+/// `Command` with every inherited `GIT_*` variable removed. Inside a git hook
+/// (prek runs `cargo test` as pre-commit) `GIT_DIR` / `GIT_INDEX_FILE` point at
+/// this repository, so fixture git commands would otherwise rewrite its config
+/// and index instead of the temp repo.
+fn command_without_git_env(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 fn run_in_dir_with_root(args: &[&str], root: &str, cwd: &std::path::Path) -> serde_json::Value {
-    let output = Command::new(binary())
+    let output = command_without_git_env(binary())
         .env("AGENT_EXEC_ROOT", root)
         .current_dir(cwd)
         .args(args)
@@ -8201,7 +8466,7 @@ fn run_in_dir_with_root(args: &[&str], root: &str, cwd: &std::path::Path) -> ser
 fn git_fixture_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().expect("git repo tempdir");
     let run_git = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = command_without_git_env("git")
             .current_dir(repo.path())
             .args(args)
             .output()

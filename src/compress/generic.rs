@@ -750,7 +750,10 @@ fn split_fixed_width_row(line: &str, spans: &[(usize, usize)]) -> Vec<String> {
             if *start >= line.len() {
                 String::new()
             } else {
-                line[*start..end].trim().to_string()
+                // Header spans are byte offsets; a row with multi-byte text can put them mid-char.
+                line[line.floor_char_boundary(*start)..line.floor_char_boundary(end)]
+                    .trim()
+                    .to_string()
             }
         })
         .collect()

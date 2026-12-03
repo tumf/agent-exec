@@ -1,3 +1,7 @@
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 #[derive(Debug, Clone)]
 pub struct CompressionCandidate {
     pub stdout: String,
@@ -367,13 +371,13 @@ fn split_search_line(line: &str) -> (String, String) {
 }
 
 fn normalize_log_line(line: &str) -> String {
-    let without_rfc3339 = regex::Regex::new(r"\d{4}-\d{2}-\d{2}[T ][0-9:.]+Z?")
-        .expect("valid timestamp regex")
-        .replace_all(line, "<ts>");
-    regex::Regex::new(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
-        .expect("valid time regex")
-        .replace_all(&without_rfc3339, "<time>")
-        .to_string()
+    static TIMESTAMP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\d{4}-\d{2}-\d{2}[T ][0-9:.]+Z?").expect("valid timestamp regex")
+    });
+    static TIME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b").expect("valid time regex"));
+    let without_rfc3339 = TIMESTAMP.replace_all(line, "<ts>");
+    TIME.replace_all(&without_rfc3339, "<time>").to_string()
 }
 
 fn is_progress_noise(line: &str) -> bool {

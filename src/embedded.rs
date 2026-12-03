@@ -880,6 +880,11 @@ impl SuperviseArgs {
         Ok(parsed)
     }
 
+    /// `--progress-every` travels in whole seconds, like `--timeout`.
+    fn progress_every_ms(&self) -> u64 {
+        self.progress_every.unwrap_or(0).saturating_mul(1000)
+    }
+
     fn supervise(self) -> anyhow::Result<()> {
         let shell_wrapper = match self.shell_wrapper_resolved {
             Some(ref json) => serde_json::from_str::<Vec<String>>(json)
@@ -899,7 +904,7 @@ impl SuperviseArgs {
             env_files: self.env_files.clone(),
             inherit_env: !self.no_inherit_env,
             stdin_file: self.stdin_file.clone(),
-            progress_every_ms: self.progress_every.unwrap_or(0),
+            progress_every_ms: self.progress_every_ms(),
             notify_command: self.notify_command.clone(),
             notify_file: self.notify_file.clone(),
             shell_wrapper,
@@ -1181,6 +1186,31 @@ mod tests {
         assert_eq!(parsed.command, vec!["echo hello".to_string()]);
     }
 
+    /// `--progress-every 30` must mean 30 s in the supervisor, not 30 ms.
+    #[test]
+    fn progress_every_survives_the_private_supervisor_handoff() {
+        let params = crate::run::SpawnSupervisorParams {
+            supervisor_exe: PathBuf::from("/nonexistent/agent-exec"),
+            job_id: "abc123".to_string(),
+            root: PathBuf::from("/tmp/root"),
+            full_log_path: "/tmp/root/abc123/full.log".to_string(),
+            abandon_job_after_ms: 0,
+            kill_after_ms: 0,
+            cwd: None,
+            env_files: vec![],
+            inherit_env: true,
+            stdin_file: None,
+            progress_every_ms: 30_000,
+            notify_command: None,
+            notify_file: None,
+            shell_wrapper: vec!["sh".to_string(), "-lc".to_string()],
+            command: vec!["echo hello".to_string()],
+        };
+        let generated = crate::run::supervisor_argv(&params).expect("generate supervisor argv");
+        let parsed = SuperviseArgs::parse(&generated[1..]).expect("generated grammar must parse");
+        assert_eq!(parsed.progress_every_ms(), 30_000);
+    }
+
     /// The producer of the private supervisor invocation and this parser must
     /// stay mutually consistent by construction.
     ///
@@ -1198,7 +1228,6 @@ mod tests {
             abandon_job_after_ms: 5_000,
             kill_after_ms: 2_000,
             cwd: None,
-            env_vars: vec![],
             env_files: vec![],
             inherit_env: true,
             stdin_file: None,
@@ -1244,7 +1273,6 @@ mod tests {
             abandon_job_after_ms: 0,
             kill_after_ms: 0,
             cwd: None,
-            env_vars: vec![],
             env_files: vec![],
             inherit_env: true,
             stdin_file: None,

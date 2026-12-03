@@ -60,6 +60,10 @@ pub fn execute_inner(opts: KillOpts) -> Result<KillData> {
 
     let state = job_dir.read_state()?;
     let signal_upper = opts.signal.to_uppercase();
+    let signal_upper = signal_upper
+        .strip_prefix("SIG")
+        .unwrap_or(&signal_upper)
+        .to_string();
 
     if *state.status() == JobStatus::Created {
         return Err(anyhow::Error::new(InvalidJobState(format!(
@@ -175,6 +179,9 @@ fn send_signal(pid: u32, signal: &str) -> Result<()> {
         "TERM" => libc::SIGTERM,
         "INT" => libc::SIGINT,
         "KILL" => libc::SIGKILL,
+        "HUP" => libc::SIGHUP,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
         _ => libc::SIGKILL, // Unknown → KILL (per design.md)
     };
     // Send signal to the process group (negative PID) so the shell wrapper

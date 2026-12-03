@@ -107,7 +107,6 @@ pub fn execute(opts: RestartOpts) -> Result<()> {
             abandon_job_after_ms,
             kill_after_ms: meta.kill_after_ms,
             cwd: meta.cwd.clone(),
-            env_vars: meta.env_vars_runtime.clone(),
             env_files: meta.env_files.clone(),
             inherit_env: meta.inherit_env,
             stdin_file: meta.stdin_file.clone(),

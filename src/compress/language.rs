@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -117,13 +118,18 @@ fn js_diagnostics(text: &str) -> Vec<Diagnostic> {
         return out;
     }
 
-    let tsc = Regex::new(r"^(?P<file>[^\s:(][^:(]*\.(?:ts|tsx|js|jsx))\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<sev>error|warning)\s+(?P<code>TS\d+):\s*(?P<msg>.+)$").unwrap();
-    let eslint = Regex::new(r"^\s*(?P<line>\d+):(?P<col>\d+)\s+(?P<sev>error|warning)\s+(?P<msg>.+?)\s+(?P<code>[\w@/-]+)$").unwrap();
-    let file_re = Regex::new(r"^[/\w_. -]+\.(?:ts|tsx|js|jsx)$").unwrap();
+    static TSC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?P<file>[^\s:(][^:(]*\.(?:ts|tsx|js|jsx))\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<sev>error|warning)\s+(?P<code>TS\d+):\s*(?P<msg>.+)$").unwrap()
+    });
+    static ESLINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?P<line>\d+):(?P<col>\d+)\s+(?P<sev>error|warning)\s+(?P<msg>.+?)\s+(?P<code>[\w@/-]+)$").unwrap()
+    });
+    static JS_FILE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[/\w_. -]+\.(?:ts|tsx|js|jsx)$").unwrap());
     let mut current_file = String::new();
 
     for line in text.lines() {
-        if let Some(caps) = tsc.captures(line) {
+        if let Some(caps) = TSC.captures(line) {
             out.push(Diagnostic {
                 file: caps["file"].to_string(),
                 line: caps["line"].parse().ok(),
@@ -135,11 +141,11 @@ fn js_diagnostics(text: &str) -> Vec<Diagnostic> {
             continue;
         }
         let trimmed = line.trim();
-        if file_re.is_match(trimmed) {
+        if JS_FILE.is_match(trimmed) {
             current_file = trimmed.to_string();
             continue;
         }
-        if let Some(caps) = eslint.captures(line) {
+        if let Some(caps) = ESLINT.captures(line) {
             out.push(Diagnostic {
                 file: if current_file.is_empty() {
                     "<unknown>".to_string()
@@ -162,13 +168,16 @@ fn python_diagnostics(text: &str) -> Vec<Diagnostic> {
     if !out.is_empty() {
         return out;
     }
-    let ruff = Regex::new(
+    static RUFF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
         r"^(?P<file>[^:]+\.py):(?P<line>\d+):(?P<col>\d+):\s*(?P<code>[A-Z]+\d+)\s+(?P<msg>.+)$",
-    )
-    .unwrap();
-    let mypy = Regex::new(r"^(?P<file>[^:]+\.py):(?P<line>\d+):\s*(?P<sev>error|note|warning):\s*(?P<msg>.+?)(?:\s+\[(?P<code>[\w-]+)\])?$" ).unwrap();
+    ).unwrap()
+    });
+    static MYPY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?P<file>[^:]+\.py):(?P<line>\d+):\s*(?P<sev>error|note|warning):\s*(?P<msg>.+?)(?:\s+\[(?P<code>[\w-]+)\])?$" ).unwrap()
+    });
     for line in text.lines() {
-        if let Some(caps) = ruff.captures(line) {
+        if let Some(caps) = RUFF.captures(line) {
             out.push(Diagnostic {
                 file: caps["file"].to_string(),
                 line: caps["line"].parse().ok(),
@@ -177,7 +186,7 @@ fn python_diagnostics(text: &str) -> Vec<Diagnostic> {
                 code: Some(caps["code"].to_string()),
                 message: caps["msg"].to_string(),
             });
-        } else if let Some(caps) = mypy.captures(line) {
+        } else if let Some(caps) = MYPY.captures(line) {
             out.push(Diagnostic {
                 file: caps["file"].to_string(),
                 line: caps["line"].parse().ok(),
@@ -196,9 +205,11 @@ fn go_diagnostics(text: &str) -> Vec<Diagnostic> {
     if !out.is_empty() {
         return out;
     }
-    let re = Regex::new(r"^(?P<file>[^:\s]+\.go):(?P<line>\d+):(?:(?P<col>\d+):)?\s*(?P<msg>.+?)(?:\s+\((?P<code>[\w.-]+)\))?$" ).unwrap();
+    static GO_DIAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?P<file>[^:\s]+\.go):(?P<line>\d+):(?:(?P<col>\d+):)?\s*(?P<msg>.+?)(?:\s+\((?P<code>[\w.-]+)\))?$" ).unwrap()
+    });
     for line in text.lines() {
-        if let Some(caps) = re.captures(line.trim()) {
+        if let Some(caps) = GO_DIAG.captures(line.trim()) {
             out.push(Diagnostic {
                 file: caps["file"].to_string(),
                 line: caps["line"].parse().ok(),
@@ -519,7 +530,7 @@ fn json_package_summary(text: &str) -> Option<String> {
 fn compact_message(message: &str) -> String {
     let trimmed = message.trim();
     if trimmed.len() > 180 {
-        format!("{}...", &trimmed[..180])
+        format!("{}...", &trimmed[..trimmed.floor_char_boundary(180)])
     } else {
         trimmed.to_string()
     }

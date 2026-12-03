@@ -467,18 +467,16 @@ impl JobDir {
         tail_lines: u64,
         max_bytes: u64,
     ) -> TailMetrics {
-        let path = self.path.join(filename);
-        let Ok(data) = std::fs::read(&path) else {
+        let Some((window, window_start, observed_bytes)) =
+            read_log_window(&self.path.join(filename), max_bytes, true)
+        else {
             return TailMetrics {
                 tail: String::new(),
                 observed_bytes: 0,
                 range: [0, 0],
             };
         };
-
-        let observed_bytes = data.len() as u64;
-        let window_start = observed_bytes.saturating_sub(max_bytes) as usize;
-        let window = &data[window_start..];
+        let window = window.as_slice();
 
         let line_start_in_window = if tail_lines == 0 {
             0
@@ -496,7 +494,7 @@ impl JobDir {
 
         let selected = &window[line_start_in_window..];
         let tail = String::from_utf8_lossy(selected).into_owned();
-        let begin = (window_start + line_start_in_window) as u64;
+        let begin = window_start + line_start_in_window as u64;
 
         TailMetrics {
             tail,
@@ -510,8 +508,9 @@ impl JobDir {
     /// Returns the first `max_bytes` bytes (decoded as UTF-8 lossy) with
     /// canonical raw byte range metadata.
     pub fn read_head_metrics(&self, filename: &str, max_bytes: u64) -> HeadMetrics {
-        let path = self.path.join(filename);
-        let Ok(data) = std::fs::read(&path) else {
+        let Some((data, _, observed_bytes)) =
+            read_log_window(&self.path.join(filename), max_bytes, false)
+        else {
             return HeadMetrics {
                 head: String::new(),
                 observed_bytes: 0,
@@ -519,11 +518,8 @@ impl JobDir {
                 range: [0, 0],
             };
         };
-
-        let observed_bytes = data.len() as u64;
-        let included_len = observed_bytes.min(max_bytes) as usize;
-        let head = String::from_utf8_lossy(&data[..included_len]).into_owned();
-        let included_bytes = included_len as u64;
+        let head = String::from_utf8_lossy(&data).into_owned();
+        let included_bytes = data.len() as u64;
 
         HeadMetrics {
             head,
@@ -601,6 +597,24 @@ impl JobDir {
         self.write_state(&state)?;
         Ok(state)
     }
+}
+
+/// Read at most `max_bytes` of `path` from its end (`from_end`) or start, without
+/// loading the rest of a possibly huge log. Returns `(bytes, window_start, file_len)`.
+fn read_log_window(
+    path: &std::path::Path,
+    max_bytes: u64,
+    from_end: bool,
+) -> Option<(Vec<u8>, u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let want = len.min(max_bytes);
+    let start = if from_end { len - want } else { 0 };
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut data = Vec::with_capacity(want as usize);
+    file.take(want).read_to_end(&mut data).ok()?;
+    Some((data, start, len))
 }
 
 /// Write `contents` to `target` atomically by writing to a temp file in the
@@ -727,6 +741,28 @@ mod tests {
             shell_wrapper: None,
             stdin_file: None,
         }
+    }
+
+    /// Head/tail read only a bounded window yet report the whole file size.
+    #[test]
+    fn log_window_reads_bound_head_and_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let job_dir = JobDir::create(root, "win", &make_meta("win", root)).unwrap();
+        std::fs::write(job_dir.stdout_path(), b"aa\nbb\ncc\ndd\n").unwrap();
+
+        let tail = job_dir.read_tail_metrics("stdout.log", 1, 7);
+        assert_eq!(tail.tail, "dd\n");
+        assert_eq!(tail.range, [9, 12]);
+        assert_eq!(tail.observed_bytes, 12);
+
+        let head = job_dir.read_head_metrics("stdout.log", 4);
+        assert_eq!(head.head, "aa\nb");
+        assert_eq!(head.range, [0, 4]);
+        assert_eq!(head.observed_bytes, 12);
+
+        let missing = job_dir.read_tail_metrics("stderr.log", 1, 7);
+        assert_eq!(missing.range, [0, 0]);
     }
 
     /// Verify that job directory creation writes meta.json and the directory exists.

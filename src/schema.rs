@@ -815,10 +815,9 @@ pub struct JobMetaJob {
 ///
 /// `env_keys` stores only the names (keys) of environment variables passed via `--env`.
 /// `env_vars` stores KEY=VALUE strings with masked values replaced by "***" (display only).
-/// `env_vars_runtime` stores the actual (unmasked) KEY=VALUE strings used at `start` time.
-///   For the `run` command, this field is empty (env vars are passed directly to the supervisor).
-///   For the `create`/`start` lifecycle, this field persists the real KEY=VALUE pairs so
-///   `start` can apply them without re-specifying CLI arguments.
+/// `env_vars_runtime` stores the actual (unmasked) KEY=VALUE strings. The supervisor
+///   reads them from here (never from argv), and `start`/`restart` reuse them without
+///   re-specifying CLI arguments. `meta.json` is written with mode 0600.
 /// `mask` stores the list of keys whose values are masked in output/metadata views.
 /// `cwd` stores the effective working directory at job creation time (canonicalized).
 ///
@@ -837,10 +836,8 @@ pub struct JobMeta {
     /// Used for display in JSON responses and metadata views only.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub env_vars: Vec<String>,
-    /// Actual (unmasked) KEY=VALUE env var pairs persisted for `start` runtime use.
-    /// Only populated in the `create`/`start` lifecycle. For `run`, this is empty
-    /// because env vars are passed directly to the supervisor.
-    /// `--env` in the create/start lifecycle is treated as durable, non-secret configuration;
+    /// Actual (unmasked) KEY=VALUE env var pairs, read by the supervisor and by
+    /// `start`/`restart`. `--env` is durable configuration (meta.json is 0600);
     /// use `--env-file` for values that should never be written to disk.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub env_vars_runtime: Vec<String>,

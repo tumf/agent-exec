@@ -471,6 +471,28 @@ fn finite_budget() {
 }
 
 #[test]
+fn finite_budget_returns_terminal_without_drain() {
+    // A terminal save whose logs never drain (dead supervisor, full disk) must
+    // not turn a finite wait into an endless one; the exit code is kept.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (job_id, _pid) = stale_fixture(root);
+    save_terminal(root, &job_id, 5, false);
+
+    let finished = spawn_wait(root, &["wait", "--until", "1", &job_id]).finish(BOUND);
+    assert_eq!(
+        finished.status.code(),
+        Some(0),
+        "stderr: {}",
+        finished.stderr
+    );
+    let v = single_json(&finished);
+    assert_eq!(v["state"], "exited", "{v}");
+    assert_eq!(v["exit_code"], 5, "{v}");
+    assert!(finished.elapsed < GRACE, "{:?}", finished.elapsed);
+}
+
+#[test]
 fn delayed_terminal() {
     // A terminal save during the grace interval wins, and drain is still awaited.
     let tmp = tempfile::tempdir().unwrap();

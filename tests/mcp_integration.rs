@@ -200,6 +200,39 @@ fn mcp_disconnect_does_not_cancel_a_managed_job() {
 }
 
 #[test]
+fn mcp_long_wait_does_not_stall_other_tools() {
+    let harness = TestHarness::new();
+    // One async worker: a wait that occupied it would stall every other request.
+    let mut mcp = McpProcess::start_with_env(harness.root(), &[("TOKIO_WORKER_THREADS", "1")]);
+    mcp.initialize();
+    let run = mcp.call(3, "run", json!({ "command": ["sleep", "30"], "until": 0 }));
+    let job_id = run["job_id"].as_str().expect("job id").to_string();
+
+    mcp.send(
+        4,
+        "tools/call",
+        json!({ "name": "wait", "arguments": { "job_id": job_id, "until": 5 } }),
+    );
+    // Let the wait handler start (and, on an async worker, block it) first.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let status = mcp.request(
+        5,
+        "tools/call",
+        json!({ "name": "status", "arguments": { "job_id": job_id } }),
+    );
+    assert_eq!(
+        status["id"], 5,
+        "status must not queue behind wait: {status}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(mcp.read_frame()["id"], 4);
+
+    let kill = mcp.call(6, "kill", json!({ "job_id": job_id }));
+    assert_envelope(&kill, "kill", true);
+}
+
+#[test]
 fn mcp_without_until_budget_preserves_legacy_defaults_and_explicit_values() {
     let harness = TestHarness::new();
     let mut mcp = McpProcess::start(harness.root());

@@ -400,6 +400,48 @@ fn test_wait_returns_terminal_state() {
 }
 
 #[test]
+fn test_wait_until_bounds_a_running_job() {
+    let srv = ServeProcess::start();
+    let (_, exec_json) = post_json(
+        &srv.url("/exec"),
+        r#"{"command":["sleep","30"],"wait":false}"#,
+    );
+    let job_id = exec_json["job_id"].as_str().expect("job_id").to_string();
+
+    let started = std::time::Instant::now();
+    let (status, json) = get_json(&srv.url(&format!("/wait/{job_id}?until=1")));
+    assert_eq!(status, 200, "GET /wait?until=1 failed: {json}");
+    assert_eq!(json["state"], "running", "{json}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let _ = post_json(&srv.url(&format!("/kill/{job_id}")), "");
+}
+
+/// `/exec` shares CLI `run`: env keys are validated and real values are
+/// persisted for `restart`.
+#[test]
+fn test_exec_uses_run_env_contract() {
+    let srv = ServeProcess::start();
+    let (status, json) = post_json(
+        &srv.url("/exec"),
+        r#"{"command":["true"],"env":{"A=B":"x"}}"#,
+    );
+    assert_eq!(status, 400, "{json}");
+    assert_eq!(json["error"]["code"], "invalid_request", "{json}");
+
+    let (status, json) = post_json(
+        &srv.url("/exec"),
+        r#"{"command":["true"],"env":{"FOO":"bar"},"wait":false}"#,
+    );
+    assert_eq!(status, 200, "{json}");
+    let job_id = json["job_id"].as_str().expect("job_id");
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(srv.root_path().join(job_id).join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["env_vars_runtime"], serde_json::json!(["FOO=bar"]));
+}
+
+#[test]
 fn test_wait_returns_output_after_terminal_before_drain() {
     let srv = ServeProcess::start();
     let (_, exec_json) = post_json(

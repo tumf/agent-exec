@@ -69,7 +69,7 @@ pub fn compress(input: CompressionInput<'_>) -> Option<crate::schema::Compressio
     }
 
     let kind = if input.mode == CompressionMode::Route {
-        route(input.command, input.stdout, input.stderr).kind
+        route(input.command, input.stdout, input.stderr)
     } else {
         mode_kind(input.mode)
     };
@@ -141,6 +141,25 @@ mod tests {
         assert!(data.applied);
         assert!(data.stdout.contains("repeated 20x"));
         assert!(data.stdout.len() < raw.len());
+    }
+
+    #[test]
+    fn route_survives_multibyte_output() {
+        // Byte 180 of the mypy message and the docker column starts fall inside a CJK char.
+        let mypy = format!("pkg/a.py:1: error: x{} [misc]\n", "あ".repeat(100));
+        let docker = "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS                     PORTS     NAMES\nabc            山田太郎  run       1h        Up 1 hour                  80/tcp    web\n";
+        for (command, stdout) in [(["mypy", "pkg"], mypy.as_str()), (["docker", "ps"], docker)] {
+            let command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
+            compress(CompressionInput {
+                command: &command,
+                stdout,
+                stderr: "",
+                stdout_original_bytes: stdout.len() as u64,
+                stderr_original_bytes: 0,
+                mode: CompressionMode::Route,
+            })
+            .expect("route mode always returns a view");
+        }
     }
 
     #[test]

@@ -15,12 +15,11 @@ use axum::{
     routing::{get, post, put},
 };
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::jobstore::{JobDir, JobNotFound, generate_job_id, resolve_root};
-use crate::schema::{JobMeta, JobMetaJob, Response, RunData, SCHEMA_VERSION};
+use crate::jobstore::JobNotFound;
+use crate::schema::{Response, SCHEMA_VERSION};
 
 /// Options for the `serve` sub-command.
 pub struct ServeOpts {
@@ -333,7 +332,7 @@ async fn health_handler() -> impl IntoResponse {
 struct ExecRequest {
     command: Option<Vec<String>>,
     cwd: Option<String>,
-    env: Option<HashMap<String, String>>,
+    env: Option<std::collections::BTreeMap<String, String>>,
     /// WARNING: Gives up on the job, terminates it, and may permanently lose
     /// unfinished results. Use `until` to stop waiting without stopping the job.
     ///
@@ -442,29 +441,33 @@ async fn exec_handler(State(state): State<Arc<AppState>>, request: Request) -> A
         );
     }
 
+    let env_vars = match crate::mcp::env_vars(req.env) {
+        Ok(value) => value,
+        Err(message) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &message),
+    };
     let root_opt = state.root.clone();
-    let env_vars: Vec<String> = req
-        .env
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
     let cwd = req.cwd;
     let wait = req.wait.unwrap_or(true);
     let until = req.until.unwrap_or(10);
     let max_bytes = req.max_bytes.unwrap_or(65536);
 
     let result = tokio::task::spawn_blocking(move || {
-        run_exec_inner(ExecParams {
-            root: root_opt,
+        // Same canonical launch as CLI `run` and MCP `run`; HTTP has never
+        // returned a compression view, so it stays off here.
+        let response = crate::run::run_response(crate::run::RunOpts {
             command,
-            cwd,
+            root: root_opt.as_deref(),
+            cwd: cwd.as_deref(),
             env_vars,
             abandon_job_after_ms,
+            acknowledge_result_loss,
             wait,
-            until,
+            until_seconds: until,
             max_bytes,
-        })
+            compression_mode: crate::compress::CompressionMode::Off,
+            ..Default::default()
+        })?;
+        Ok::<_, anyhow::Error>(serde_json::to_value(&response)?)
     })
     .await;
 
@@ -477,129 +480,6 @@ async fn exec_handler(State(state): State<Arc<AppState>>, request: Request) -> A
             &format!("task error: {e}"),
         ),
     }
-}
-
-struct ExecParams {
-    root: Option<String>,
-    command: Vec<String>,
-    cwd: Option<String>,
-    env_vars: Vec<String>,
-    /// Already-admitted runtime-abandonment limit in milliseconds; 0 = unlimited.
-    abandon_job_after_ms: u64,
-    wait: bool,
-    until: u64,
-    max_bytes: u64,
-}
-
-fn run_exec_inner(p: ExecParams) -> Result<serde_json::Value> {
-    use crate::run::{
-        SpawnSupervisorParams, now_rfc3339_pub, observe_inline_output, pre_create_log_files,
-        resolve_effective_cwd, spawn_supervisor_process,
-    };
-
-    let elapsed_start = std::time::Instant::now();
-    let resolved_root = resolve_root(p.root.as_deref());
-    std::fs::create_dir_all(&resolved_root)
-        .map_err(|e| anyhow::anyhow!("create jobs root: {e}"))?;
-
-    let job_id = generate_job_id(&resolved_root)?;
-    let created_at = now_rfc3339_pub();
-    let effective_cwd = resolve_effective_cwd(p.cwd.as_deref());
-    let shell_wrapper = crate::config::default_shell_wrapper();
-
-    let env_keys: Vec<String> = p
-        .env_vars
-        .iter()
-        .map(|kv| kv.split('=').next().unwrap_or(kv).to_string())
-        .collect();
-
-    let meta = JobMeta {
-        job: JobMetaJob { id: job_id.clone() },
-        schema_version: SCHEMA_VERSION.to_string(),
-        command: p.command.clone(),
-        created_at,
-        root: resolved_root.display().to_string(),
-        env_keys,
-        env_vars: p.env_vars.clone(),
-        env_vars_runtime: vec![],
-        mask: vec![],
-        cwd: Some(effective_cwd),
-        notification: None,
-        inherit_env: true,
-        env_files: vec![],
-        // Dual-written for one migration release; see `JobMeta::set_abandon_job_after_ms`.
-        abandon_job_after_ms: Some(p.abandon_job_after_ms),
-        timeout_ms: Some(p.abandon_job_after_ms),
-        kill_after_ms: 0,
-        progress_every_ms: 0,
-        shell_wrapper: Some(shell_wrapper.clone()),
-        stdin_file: None,
-        tags: vec![],
-    };
-
-    let job_dir = JobDir::create(&resolved_root, &job_id, &meta)?;
-    pre_create_log_files(&job_dir)?;
-    // `running` is published by the acknowledged supervisor, not by this launcher.
-    job_dir.init_state_created()?;
-
-    spawn_supervisor_process(
-        &job_dir,
-        SpawnSupervisorParams {
-            supervisor_exe: crate::run::default_supervisor_exe()?,
-            job_id: job_id.clone(),
-            root: resolved_root.clone(),
-            full_log_path: job_dir.full_log_path().display().to_string(),
-            abandon_job_after_ms: p.abandon_job_after_ms,
-            kill_after_ms: 0,
-            cwd: p.cwd.clone(),
-            env_vars: p.env_vars.clone(),
-            env_files: vec![],
-            inherit_env: true,
-            stdin_file: None,
-            progress_every_ms: 0,
-            notify_command: None,
-            notify_file: None,
-            shell_wrapper: shell_wrapper.clone(),
-            command: p.command.clone(),
-        },
-    )?;
-
-    let stdout_log_path = job_dir.stdout_path().display().to_string();
-    let stderr_log_path = job_dir.stderr_path().display().to_string();
-
-    let observation = observe_inline_output(&job_dir, p.wait, p.until, false, p.max_bytes)?;
-
-    let elapsed_ms = elapsed_start.elapsed().as_millis() as u64;
-
-    let response = Response::new(
-        "run",
-        RunData {
-            job_id,
-            root: crate::jobstore::root_reference(&resolved_root)?,
-            state: observation.state,
-            tags: vec![],
-            env_vars: vec![],
-            stdout_log_path,
-            stderr_log_path,
-            elapsed_ms,
-            waited_ms: observation.waited_ms,
-            stdout: observation.stdout,
-            stderr: observation.stderr,
-            stdout_range: observation.stdout_range,
-            stderr_range: observation.stderr_range,
-            stdout_total_bytes: observation.stdout_total_bytes,
-            stderr_total_bytes: observation.stderr_total_bytes,
-            encoding: observation.encoding,
-            exit_code: observation.exit_code,
-            finished_at: observation.finished_at,
-            signal: observation.signal,
-            duration_ms: observation.duration_ms,
-            compression: None,
-            notification: None,
-        },
-    );
-
-    Ok(serde_json::to_value(&response)?)
 }
 
 // ---- GET /status/:id ----
@@ -661,15 +541,31 @@ async fn tail_handler(State(state): State<Arc<AppState>>, Path(id): Path<String>
 
 // ---- GET /wait/:id ----
 
-async fn wait_handler(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> AxumResponse {
+#[derive(Deserialize)]
+struct WaitQuery {
+    #[serde(default)]
+    until: Option<u64>,
+    #[serde(default)]
+    forever: Option<bool>,
+}
+
+async fn wait_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<WaitQuery>,
+) -> AxumResponse {
     let root_opt = state.root.clone();
+    // Bounded like CLI `wait` (30 s): an unbounded wait would pin a blocking
+    // thread even after the client disconnects.
+    let until_seconds = query.until.unwrap_or(30);
+    let forever = query.forever.unwrap_or(false);
     let result = tokio::task::spawn_blocking(move || {
         let response = crate::wait::wait_response(crate::wait::WaitOpts {
             job_id: &id,
             root: root_opt.as_deref(),
             poll_seconds: 1,
-            until_seconds: 0,
-            forever: true,
+            until_seconds,
+            forever,
         })?;
         Ok::<_, anyhow::Error>(serde_json::to_value(&response)?)
     })
