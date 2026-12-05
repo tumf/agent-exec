@@ -135,19 +135,9 @@ impl McpProcess {
 
 /// Path to the compiled binary.
 pub fn binary() -> PathBuf {
-    // Prefer the current exe's directory (works inside cargo test).
-    let mut p = std::env::current_exe().expect("current exe");
-    p.pop(); // remove test binary name
-    // In release mode there's no "deps" subdirectory; try both.
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    // Binary name is "agent-exec" as defined in [[bin]] of Cargo.toml.
-    p.push("agent-exec");
-    if cfg!(windows) {
-        p.set_extension("exe");
-    }
-    p
+    // Cargo's path to the built binary; guessing from current_exe() breaks
+    // under the build-dir layout, where test binaries live outside target/debug.
+    PathBuf::from(env!("CARGO_BIN_EXE_agent-exec"))
 }
 
 /// Test harness that owns an isolated temporary root directory.
